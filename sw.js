@@ -1,6 +1,6 @@
 // Service worker: l'app funziona offline. Prima prova la rete (così gli aggiornamenti arrivano subito),
 // se non c'è connessione usa la copia salvata.
-const CACHE = 'frigo-v2';
+const CACHE = 'frigo-v3';
 const ASSETS = ['./', './index.html', './manifest.webmanifest'];
 
 self.addEventListener('install', e => {
@@ -18,6 +18,9 @@ self.addEventListener('activate', e => {
 
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
+  const u = new URL(e.request.url);
+  // Gestisce solo il nostro sito e la libreria di scansione; le richieste a Open Food Facts passano dirette.
+  if (u.origin !== location.origin && !/(^|\.)(jsdelivr\.net|unpkg\.com)$/.test(u.hostname)) return;
   e.respondWith(
     fetch(e.request)
       .then(res => {

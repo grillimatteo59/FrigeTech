@@ -27,7 +27,7 @@ input,select,button,textarea{font:inherit;color:inherit}
 .chips::-webkit-scrollbar{display:none}
 .chip{flex:none;border:1px solid var(--line);background:var(--card);padding:6px 12px;border-radius:999px;font-size:14px;color:var(--muted)}
 .chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
-main{padding:12px 16px calc(110px + env(safe-area-inset-bottom))}
+main{padding:12px 16px calc(170px + env(safe-area-inset-bottom))}
 .item{display:grid;grid-template-columns:6px 1fr auto;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px 12px 0;margin-bottom:10px;overflow:hidden;cursor:pointer}
 .item:active{opacity:.7}
 .bar{align-self:stretch;background:var(--none)}
@@ -56,6 +56,10 @@ label input,label select,label textarea{display:block;width:100%;margin-top:4px;
 .actions .danger{color:var(--exp)}
 textarea{min-height:140px!important;font:13px/1.35 ui-monospace,Menlo,monospace!important;-webkit-appearance:none}
 .note{font-size:13px;color:var(--muted);margin:0 0 12px}
+#fabScan{position:fixed;right:20px;bottom:calc(92px + env(safe-area-inset-bottom));padding:12px 18px;border-radius:999px;border:0;background:var(--card);color:var(--text);font-weight:600;font-size:15px;box-shadow:0 0 0 1px var(--line),0 4px 14px rgba(0,0,0,.18)}
+.scanbox{position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:4/3;margin-bottom:12px}
+.scanbox video{width:100%;height:100%;object-fit:cover;display:block}
+.scanbox::after{content:"";position:absolute;left:10%;right:10%;top:50%;height:2px;background:rgba(255,70,70,.85)}
 </style>
 </head>
 <body>
@@ -70,6 +74,7 @@ textarea{min-height:140px!important;font:13px/1.35 ui-monospace,Menlo,monospace!
 
 <main id="list"></main>
 <button id="fab" aria-label="Aggiungi alimento">+</button>
+<button id="fabScan" aria-label="Scansiona codice a barre">📷 Scansiona</button>
 
 <div id="overlay" class="overlay hidden">
   <form id="form" class="sheet hidden" autocomplete="off">
@@ -112,6 +117,17 @@ textarea{min-height:140px!important;font:13px/1.35 ui-monospace,Menlo,monospace!
     <div class="actions">
       <button type="button" id="bClear" class="danger">Svuota frigo</button>
       <button type="button" id="bClose">Chiudi</button>
+    </div>
+  </div>
+
+  <div id="scanner" class="sheet hidden">
+    <h2>Scansiona codice a barre</h2>
+    <div class="scanbox"><video id="scanVideo" playsinline muted autoplay></video></div>
+    <p class="note" id="scanMsg"></p>
+    <label>Oppure scrivi il codice<input id="scanManual" inputmode="numeric" pattern="[0-9]*" placeholder="es. 8001234567890"></label>
+    <div class="actions">
+      <button type="button" id="scanClose">Chiudi</button>
+      <button type="button" id="scanGo" class="primary">Cerca codice</button>
     </div>
   </div>
 </div>
@@ -214,7 +230,7 @@ function render(){
 }
 
 // ---------- form ----------
-let editingId = null, expTouched = false;
+let editingId = null, expTouched = false, formBarcode = '';
 const overlay = $('#overlay'), form = $('#form'), backup = $('#backup');
 
 function findShelf(name){
@@ -229,28 +245,33 @@ function setHint(){
   $('#hint').textContent = s ? `Stima da tabella: circa ${s[0]} giorni in frigo` : '';
 }
 function openSheet(which){
+  if(which !== 'scanner') stopScan();
   overlay.classList.remove('hidden');
   form.classList.toggle('hidden', which !== 'form');
   backup.classList.toggle('hidden', which !== 'backup');
+  $('#scanner').classList.toggle('hidden', which !== 'scanner');
   document.body.style.overflow = 'hidden';
 }
-function closeSheet(){ overlay.classList.add('hidden'); document.body.style.overflow = ''; }
+function closeSheet(){ stopScan(); overlay.classList.add('hidden'); document.body.style.overflow = ''; }
 
-function openForm(id){
+function openForm(id, pre){
   editingId = id || null;
   const it = items.find(i => i.id === id);
+  const src = it || pre || null;
+  formBarcode = (it && it.barcode) || (pre && pre.barcode) || '';
   $('#formTitle').textContent = it ? 'Modifica alimento' : 'Nuovo alimento';
   $('#btnDel').classList.toggle('hidden', !it);
-  $('#fName').value = it ? it.name : '';
-  $('#fQty').value = it ? (it.qty ?? '') : 1;
-  $('#fUnit').value = it ? (it.unit || 'pz') : 'pz';
-  $('#fCat').value = it ? (it.cat || 'Altro') : 'Altro';
-  $('#fExp').value = it ? (it.expiry || '') : '';
-  $('#fNote').value = it ? (it.note || '') : '';
-  expTouched = !!it;
+  $('#fName').value = src ? src.name : '';
+  $('#fQty').value = src ? (src.qty ?? '') : 1;
+  $('#fUnit').value = src ? (src.unit || 'pz') : 'pz';
+  $('#fCat').value = src ? (src.cat || 'Altro') : 'Altro';
+  $('#fExp').value = src ? (src.expiry || '') : '';
+  $('#fNote').value = src ? (src.note || '') : '';
+  expTouched = !!it || !!(pre && pre.expiry);
   setHint();
+  if(pre && pre.hint) $('#hint').textContent = pre.hint;
   openSheet('form');
-  if(!it) setTimeout(() => $('#fName').focus(), 250);
+  if(!src || (pre && !pre.name)) setTimeout(() => $('#fName').focus(), 250);
 }
 
 $('#fName').addEventListener('input', () => {
@@ -286,8 +307,13 @@ form.addEventListener('submit', e => {
     unit: $('#fUnit').value,
     cat: $('#fCat').value,
     expiry: $('#fExp').value || '',
-    note: $('#fNote').value.trim()
+    note: $('#fNote').value.trim(),
+    barcode: formBarcode
   };
+  if(formBarcode){
+    barcodeCache[formBarcode] = { name: data.name, cat: data.cat, unit: data.unit, qty: data.qty, note: data.note };
+    saveBarcodes();
+  }
   if(editingId){
     const it = items.find(i => i.id === editingId);
     Object.assign(it, data);
@@ -312,7 +338,7 @@ $('#bRestore').onclick = () => {
     const v = JSON.parse($('#bText').value);
     if(!Array.isArray(v) || v.some(i => !i || typeof i.name !== 'string')) throw 0;
     if(!confirm(`Sostituire il frigo attuale con ${v.length} prodotti?`)) return;
-    items = v.map(i => ({ id: i.id || uid(), added: i.added || iso(today()), qty: i.qty ?? null, unit: i.unit || 'pz', cat: i.cat || 'Altro', expiry: i.expiry || '', note: i.note || '', name: i.name }));
+    items = v.map(i => ({ id: i.id || uid(), added: i.added || iso(today()), qty: i.qty ?? null, unit: i.unit || 'pz', cat: i.cat || 'Altro', expiry: i.expiry || '', note: i.note || '', barcode: i.barcode || '', name: i.name }));
     save(); render(); closeSheet();
   } catch { alert('Backup non valido.'); }
 };
@@ -325,6 +351,139 @@ $('#list').addEventListener('click', e => { const el = e.target.closest('.item')
 $('#chips').addEventListener('click', e => { const b = e.target.closest('.chip'); if(b){ filterCat = b.dataset.cat; render(); } });
 $('#search').addEventListener('input', e => { query = e.target.value; render(); });
 $('#fab').onclick = () => openForm();
+
+// ---------- scansione codice a barre ----------
+const BKEY = 'frigo.barcodes.v1';
+const ZXING_URLS = [
+  'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js',
+  'https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js',
+  'https://unpkg.com/@zxing/library@latest'
+];
+let barcodeCache = {};
+try { barcodeCache = JSON.parse(localStorage.getItem(BKEY) || '{}') || {}; } catch { barcodeCache = {}; }
+function saveBarcodes(){ try { localStorage.setItem(BKEY, JSON.stringify(barcodeCache)); } catch {} }
+
+let zxingPromise = null, reader = null, scanning = false;
+const setScanMsg = t => { $('#scanMsg').textContent = t; };
+
+function loadScript(src){
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => window.ZXing ? res() : rej(new Error('no ZXing'));
+    s.onerror = () => rej(new Error('load'));
+    document.head.appendChild(s);
+  });
+}
+function loadZXing(){
+  if(window.ZXing) return Promise.resolve();
+  if(!zxingPromise){
+    zxingPromise = (async () => {
+      for(const u of ZXING_URLS){ try { await loadScript(u); return; } catch {} }
+      throw new Error('zxing');
+    })().catch(e => { zxingPromise = null; throw e; });
+  }
+  return zxingPromise;
+}
+function stopScan(){
+  scanning = false;
+  try { if(reader) reader.reset(); } catch {}
+  reader = null;
+  const v = $('#scanVideo');
+  try { if(v.srcObject) v.srcObject.getTracks().forEach(t => t.stop()); } catch {}
+  v.srcObject = null;
+}
+
+async function startScan(){
+  $('#scanManual').value = '';
+  setScanMsg('Avvio fotocamera…');
+  openSheet('scanner');
+  try { await loadZXing(); }
+  catch { setScanMsg('Scanner non caricato (serve internet la prima volta). Scrivi il codice qui sotto.'); return; }
+  if(overlay.classList.contains('hidden') || $('#scanner').classList.contains('hidden')) return;
+  try {
+    const hints = new Map();
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+      ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.UPC_E
+    ]);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    reader = new ZXing.BrowserMultiFormatReader(hints, 300);
+    scanning = true;
+    setScanMsg('Inquadra il codice a barre sulla confezione.');
+    const v = $('#scanVideo');
+    const cb = result => { if(result && scanning){ scanning = false; processCode(result.getText()); } };
+    if(typeof reader.decodeFromConstraints === 'function'){
+      await reader.decodeFromConstraints({ audio: false, video: { facingMode: { ideal: 'environment' } } }, v, cb);
+    } else {
+      await reader.decodeFromVideoDevice(null, v, cb);
+    }
+  } catch {
+    if(overlay.classList.contains('hidden')) return;
+    scanning = false;
+    setScanMsg('Fotocamera non disponibile: controlla il permesso in Impostazioni → Safari → Fotocamera. Puoi scrivere il codice qui sotto.');
+  }
+}
+
+function catFromTags(tags){
+  const t = (tags || []).join(' ').toLowerCase();
+  if(/cold-cut|charcuter|ham|sausage|salami|prosciutto|bresaola|speck/.test(t)) return 'Salumi';
+  if(/meat|poultry|fish|seafood|chicken|beef|pork/.test(t)) return 'Carne e pesce';
+  if(/dairies|milk|cheese|yogurt|yoghurt|egg|butter|cream/.test(t)) return 'Latticini';
+  if(/fruit|vegetable|salad/.test(t)) return 'Frutta e verdura';
+  if(/sauce|beverage|juice|pasta|bread|cereal|legume|spread|condiment|snack|biscuit/.test(t)) return 'Dispensa';
+  return 'Altro';
+}
+
+// Cerca il prodotto su Open Food Facts. Restituisce null se non esiste, lancia errore se manca la rete.
+async function lookupOFF(code){
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch('https://world.openfoodfacts.org/api/v2/product/' + encodeURIComponent(code) +
+      '.json?fields=product_name,product_name_it,generic_name,brands,quantity,categories_tags', { signal: ctrl.signal });
+    if(r.status === 404) return null;
+    if(!r.ok) throw new Error('http ' + r.status);
+    const j = await r.json();
+    if(j.status !== 1 || !j.product) return null;
+    const p = j.product;
+    const name = (p.product_name_it || p.product_name || p.generic_name || '').trim();
+    if(!name) return null;
+    const brand = (p.brands || '').split(',')[0].trim();
+    return {
+      name: cap(name), cat: catFromTags(p.categories_tags), unit: 'pz', qty: 1,
+      note: [brand, (p.quantity || '').trim()].filter(Boolean).join(' · ')
+    };
+  } finally { clearTimeout(timer); }
+}
+
+async function processCode(raw){
+  const code = String(raw).replace(/\D/g, '');
+  if(code.length < 8){ setScanMsg('Codice non valido: servono almeno 8 cifre.'); return; }
+  stopScan();
+  setScanMsg('Codice ' + code + ': cerco il prodotto…');
+  let p = barcodeCache[code] || null, offline = false;
+  if(!p){
+    try { p = await lookupOFF(code); } catch { offline = true; }
+  }
+  if(overlay.classList.contains('hidden')) return;
+  const pre = {
+    barcode: code, name: p ? p.name : '', cat: p ? (p.cat || 'Altro') : 'Altro', unit: p ? (p.unit || 'pz') : 'pz',
+    qty: p ? (p.qty ?? 1) : 1, note: p ? (p.note || '') : '', expiry: '', hint: ''
+  };
+  const s = findShelf(pre.name);
+  if(s){ pre.expiry = addDays(s[0]); if(pre.cat === 'Altro') pre.cat = s[1]; }
+  if(!p) pre.hint = offline
+    ? 'Nessuna connessione: compila a mano, ricorderò il codice.'
+    : 'Prodotto non trovato nel database: compila a mano, la prossima volta lo ricorderò.';
+  else if(s) pre.hint = 'Scadenza stimata dalla tabella: controlla la data sulla confezione.';
+  else pre.hint = 'Inserisci la data di scadenza riportata sulla confezione.';
+  openForm(null, pre);
+}
+
+$('#fabScan').onclick = startScan;
+$('#scanClose').onclick = closeSheet;
+$('#scanGo').onclick = () => processCode($('#scanManual').value);
+$('#scanManual').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); processCode(e.target.value); } });
 
 // ---------- avvio ----------
 $('#fCat').innerHTML = CATS.map(c => `<option>${c}</option>`).join('');
