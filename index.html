@@ -124,12 +124,14 @@ textarea{min-height:140px!important;font:13px/1.35 ui-monospace,Menlo,monospace!
     <h2>Scansiona codice a barre</h2>
     <div class="scanbox"><video id="scanVideo" playsinline muted autoplay></video></div>
     <p class="note" id="scanMsg"></p>
+    <div class="actions" style="margin:0 0 12px"><button type="button" id="scanPhotoBtn">📸 Scatta foto del codice</button></div>
+    <input type="file" id="scanPhoto" accept="image/*" capture="environment" style="display:none">
     <label>Oppure scrivi il codice<input id="scanManual" inputmode="numeric" pattern="[0-9]*" placeholder="es. 8001234567890"></label>
     <div class="actions">
       <button type="button" id="scanClose">Chiudi</button>
       <button type="button" id="scanGo" class="primary">Cerca codice</button>
     </div>
-    <p class="note" style="text-align:center;margin:12px 0 0">App v2.1</p>
+    <p class="note" style="text-align:center;margin:12px 0 0">App v2.2</p>
   </div>
 </div>
 
@@ -364,7 +366,7 @@ let barcodeCache = {};
 try { barcodeCache = JSON.parse(localStorage.getItem(BKEY) || '{}') || {}; } catch { barcodeCache = {}; }
 function saveBarcodes(){ try { localStorage.setItem(BKEY, JSON.stringify(barcodeCache)); } catch {} }
 
-let zxingPromise = null, reader = null, scanning = false;
+let zxingPromise = null, stream = null, scanTimer = null, scanning = false, mode = 0, decoder = null;
 const setScanMsg = t => { $('#scanMsg').textContent = t; };
 
 function loadScript(src){
@@ -388,41 +390,125 @@ function loadZXing(){
 }
 function stopScan(){
   scanning = false;
-  try { if(reader) reader.reset(); } catch {}
-  reader = null;
+  clearTimeout(scanTimer); scanTimer = null;
+  try { if(stream) stream.getTracks().forEach(t => t.stop()); } catch {}
+  stream = null;
   const v = $('#scanVideo');
-  try { if(v.srcObject) v.srcObject.getTracks().forEach(t => t.stop()); } catch {}
+  try { v.pause(); } catch {}
   v.srcObject = null;
+}
+
+function getDecoder(){
+  if(!decoder){
+    const hints = new Map();
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+      ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.UPC_E
+    ]);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    decoder = { reader: new ZXing.MultiFormatReader(), hints };
+  }
+  return decoder;
+}
+
+// Ritaglia (sx,sy,cw,ch) dalla sorgente, riduce a maxW di larghezza e, se richiesto, ruota di 90°.
+const work = document.createElement('canvas');
+function draw(src, sx, sy, cw, ch, maxW, rotate){
+  const k = Math.min(1, maxW / (rotate ? ch : cw));
+  const dw = Math.max(1, Math.round(cw * k)), dh = Math.max(1, Math.round(ch * k));
+  work.width = rotate ? dh : dw;
+  work.height = rotate ? dw : dh;
+  const ctx = work.getContext('2d', { willReadFrequently: true });
+  ctx.save();
+  if(rotate){ ctx.translate(work.width, 0); ctx.rotate(Math.PI / 2); }
+  ctx.drawImage(src, sx, sy, cw, ch, 0, 0, dw, dh);
+  ctx.restore();
+  return work;
+}
+function decodeCanvas(cv){
+  const w = cv.width, h = cv.height;
+  const d = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+  const lum = new Uint8ClampedArray(w * h);
+  for(let i = 0, j = 0; i < lum.length; i++, j += 4) lum[i] = (d[j] * 306 + d[j+1] * 601 + d[j+2] * 117) >> 10;
+  const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum, w, h)));
+  const dec = getDecoder();
+  try { return dec.reader.decode(bmp, dec.hints).getText(); } catch { return null; }
+}
+// Un fotogramma: alterna fascia orizzontale e fascia verticale (ruotata), così legge il codice in entrambe le posizioni.
+function decodeFrame(v){
+  const vw = v.videoWidth, vh = v.videoHeight;
+  const rot = mode === 1; mode ^= 1;
+  const cw = Math.round(rot ? vw * 0.55 : vw * 0.9), ch = Math.round(rot ? vh * 0.9 : vh * 0.55);
+  return decodeCanvas(draw(v, Math.round((vw - cw) / 2), Math.round((vh - ch) / 2), cw, ch, 1280, rot));
+}
+function decodePhoto(img){
+  const w = img.naturalWidth, h = img.naturalHeight;
+  for(const maxW of [2400, 1400]){
+    for(const rot of [false, true]){
+      const code = decodeCanvas(draw(img, 0, 0, w, h, maxW, rot));
+      if(code) return code;
+    }
+  }
+  return null;
+}
+function tick(){
+  if(!scanning) return;
+  const v = $('#scanVideo');
+  try {
+    if(v.readyState >= 2 && v.videoWidth){
+      const code = decodeFrame(v);
+      if(code){ scanning = false; processCode(code); return; }
+    }
+  } catch {}
+  scanTimer = setTimeout(tick, 120);
 }
 
 async function startScan(){
   $('#scanManual').value = '';
   setScanMsg('Avvio fotocamera…');
   openSheet('scanner');
-  try { await loadZXing(); }
+  try { await loadZXing(); getDecoder(); }
   catch { setScanMsg('Scanner non caricato (serve internet la prima volta). Scrivi il codice qui sotto.'); return; }
-  if(overlay.classList.contains('hidden') || $('#scanner').classList.contains('hidden')) return;
+  const closed = () => overlay.classList.contains('hidden') || $('#scanner').classList.contains('hidden');
+  if(closed()) return;
   try {
-    const hints = new Map();
-    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
-      ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.UPC_E
-    ]);
-    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-    reader = new ZXing.BrowserMultiFormatReader(hints, 300);
-    scanning = true;
-    setScanMsg('Inquadra il codice a barre sulla confezione.');
+    const s = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+    if(closed()){ s.getTracks().forEach(t => t.stop()); return; }
+    stream = s;
     const v = $('#scanVideo');
-    const cb = result => { if(result && scanning){ scanning = false; processCode(result.getText()); } };
-    if(typeof reader.decodeFromConstraints === 'function'){
-      await reader.decodeFromConstraints({ audio: false, video: { facingMode: { ideal: 'environment' } } }, v, cb);
-    } else {
-      await reader.decodeFromVideoDevice(null, v, cb);
-    }
+    v.srcObject = s;
+    await v.play();
+    try {
+      const tr = s.getVideoTracks()[0];
+      const caps = tr.getCapabilities ? tr.getCapabilities() : {};
+      if(caps.focusMode && caps.focusMode.indexOf('continuous') >= 0) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+    } catch {}
+    scanning = true; mode = 0;
+    setScanMsg('Inquadra il codice a barre. Se non lo legge, usa “Scatta foto”.');
+    tick();
   } catch {
-    if(overlay.classList.contains('hidden')) return;
+    if(closed()) return;
     scanning = false;
-    setScanMsg('Fotocamera non disponibile: controlla il permesso in Impostazioni → Safari → Fotocamera. Puoi scrivere il codice qui sotto.');
+    setScanMsg('Fotocamera non disponibile: controlla il permesso in Impostazioni → Safari → Fotocamera. Puoi usare “Scatta foto” o scrivere il codice.');
   }
+}
+
+async function onPhoto(file){
+  if(!file) return;
+  setScanMsg('Leggo la foto…');
+  try { await loadZXing(); getDecoder(); }
+  catch { setScanMsg('Scanner non caricato (serve internet la prima volta). Scrivi il codice qui sotto.'); return; }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => {
+      const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('img')); i.src = url;
+    });
+    const code = decodePhoto(img);
+    if(code) processCode(code);
+    else setScanMsg('Codice non riconosciuto nella foto. Avvicinati, tieni le barre ben dritte e illuminate, poi riprova o scrivi il numero.');
+  } catch { setScanMsg('Non riesco a leggere la foto. Scrivi il codice qui sotto.'); }
+  finally { URL.revokeObjectURL(url); }
 }
 
 function catFromTags(tags){
@@ -501,12 +587,15 @@ async function processCode(raw){
     : 'Prodotto non trovato nel database: compila a mano, la prossima volta lo ricorderò.';
   else if(s) pre.hint = 'Scadenza stimata dalla tabella: controlla la data sulla confezione.';
   else pre.hint = 'Inserisci la data di scadenza riportata sulla confezione.';
+  pre.hint = 'Codice ' + code + ' · ' + pre.hint;
   openForm(null, pre);
 }
 
 $('#fabScan').onclick = startScan;
 $('#scanClose').onclick = closeSheet;
 $('#scanGo').onclick = () => processCode($('#scanManual').value);
+$('#scanPhotoBtn').onclick = () => { stopScan(); $('#scanPhoto').click(); };
+$('#scanPhoto').addEventListener('change', e => { const f = e.target.files && e.target.files[0]; e.target.value = ''; onPhoto(f); });
 $('#scanManual').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); processCode(e.target.value); } });
 
 // ---------- avvio ----------
