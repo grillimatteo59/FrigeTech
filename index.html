@@ -129,6 +129,7 @@ textarea{min-height:140px!important;font:13px/1.35 ui-monospace,Menlo,monospace!
       <button type="button" id="scanClose">Chiudi</button>
       <button type="button" id="scanGo" class="primary">Cerca codice</button>
     </div>
+    <p class="note" style="text-align:center;margin:12px 0 0">App v2.1</p>
   </div>
 </div>
 
@@ -434,26 +435,48 @@ function catFromTags(tags){
   return 'Altro';
 }
 
-// Cerca il prodotto su Open Food Facts. Restituisce null se non esiste, lancia errore se manca la rete.
-async function lookupOFF(code){
+// Cerca il prodotto su Open Food Facts (indirizzo v2 documentato, con v0 come riserva).
+// Restituisce null se il prodotto non esiste, lancia un errore se il servizio non risponde.
+function parseOFF(p){
+  const name = (p.product_name_it || p.product_name || p.generic_name || '').trim();
+  if(!name) return null;
+  const brand = (p.brands || '').split(',')[0].trim();
+  return {
+    name: cap(name), cat: catFromTags(p.categories_tags), unit: 'pz', qty: 1,
+    note: [brand, (p.quantity || '').trim()].filter(Boolean).join(' · ')
+  };
+}
+async function getJSON(url){
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const timer = setTimeout(() => ctrl.abort(), 10000);
   try {
-    const r = await fetch('https://world.openfoodfacts.org/api/v2/product/' + encodeURIComponent(code) +
-      '.json?fields=product_name,product_name_it,generic_name,brands,quantity,categories_tags', { signal: ctrl.signal });
-    if(r.status === 404) return null;
-    if(!r.ok) throw new Error('http ' + r.status);
-    const j = await r.json();
-    if(j.status !== 1 || !j.product) return null;
-    const p = j.product;
-    const name = (p.product_name_it || p.product_name || p.generic_name || '').trim();
-    if(!name) return null;
-    const brand = (p.brands || '').split(',')[0].trim();
-    return {
-      name: cap(name), cat: catFromTags(p.categories_tags), unit: 'pz', qty: 1,
-      note: [brand, (p.quantity || '').trim()].filter(Boolean).join(' · ')
-    };
+    const r = await fetch(url, { signal: ctrl.signal });
+    let j = null;
+    try { j = await r.json(); } catch {}
+    return { code: r.status, ok: r.ok, json: j };
   } finally { clearTimeout(timer); }
+}
+async function lookupOFF(code){
+  const c = encodeURIComponent(code);
+  const urls = [
+    'https://world.openfoodfacts.org/api/v2/product/' + c + '?fields=product_name,product_name_it,generic_name,brands,quantity,categories_tags',
+    'https://world.openfoodfacts.org/api/v0/product/' + c + '.json'
+  ];
+  let answered = false, lastErr = null;
+  for(const u of urls){
+    try {
+      const r = await getJSON(u);
+      if(r.json && r.json.status === 1 && r.json.product){
+        const out = parseOFF(r.json.product);
+        if(out) return out;
+        answered = true; continue;
+      }
+      if(r.json && (r.ok || r.code === 404)) answered = true;
+      else lastErr = new Error('risposta non valida, HTTP ' + r.code);
+    } catch(e){ lastErr = e; }
+  }
+  if(answered) return null;
+  throw lastErr || new Error('nessuna risposta');
 }
 
 async function processCode(raw){
@@ -461,9 +484,10 @@ async function processCode(raw){
   if(code.length < 8){ setScanMsg('Codice non valido: servono almeno 8 cifre.'); return; }
   stopScan();
   setScanMsg('Codice ' + code + ': cerco il prodotto…');
-  let p = barcodeCache[code] || null, offline = false;
+  let p = barcodeCache[code] || null, errMsg = '';
   if(!p){
-    try { p = await lookupOFF(code); } catch { offline = true; }
+    try { p = await lookupOFF(code); }
+    catch(e){ errMsg = (e && e.message) ? e.message : String(e); }
   }
   if(overlay.classList.contains('hidden')) return;
   const pre = {
@@ -472,8 +496,8 @@ async function processCode(raw){
   };
   const s = findShelf(pre.name);
   if(s){ pre.expiry = addDays(s[0]); if(pre.cat === 'Altro') pre.cat = s[1]; }
-  if(!p) pre.hint = offline
-    ? 'Nessuna connessione: compila a mano, ricorderò il codice.'
+  if(!p) pre.hint = errMsg
+    ? (navigator.onLine === false ? 'Nessuna connessione' : 'Ricerca non riuscita (' + errMsg + ')') + ': compila a mano, ricorderò il codice.'
     : 'Prodotto non trovato nel database: compila a mano, la prossima volta lo ricorderò.';
   else if(s) pre.hint = 'Scadenza stimata dalla tabella: controlla la data sulla confezione.';
   else pre.hint = 'Inserisci la data di scadenza riportata sulla confezione.';
